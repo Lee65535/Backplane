@@ -234,6 +234,16 @@ mod tests {
         e.backspace(false); assert_eq!(e.text(), "ab");
         let mut f = typed("e\u{301}x"); f.left(false, false); f.backspace(false); assert_eq!(f.text(), "x");
     }
+    #[test] fn clearing_the_last_pinyin_keeps_the_previous_grapheme_until_backspace() {
+        for prefix in ["字", "👩‍💻", "a"] {
+            let mut e = Editor::new(prefix);
+            for text in ["ni", "n", ""] { e.ime(None, text, true, None); }
+            assert!(e.marked.is_none());
+            assert_eq!(e.text(), prefix);
+            e.backspace(false);
+            assert_eq!(e.text(), "");
+        }
+    }
     #[test] fn ime_composition_is_replaced_by_the_commit() {
         let mut e = typed("x"); e.insert("に"); e.marked = Some(1..1 + "に".len());
         e.insert("日本"); assert_eq!(e.text(), "x日本"); assert!(e.marked.is_none());

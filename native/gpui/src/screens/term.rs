@@ -16,6 +16,65 @@ use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 actions!(term, [Copy, Paste]);
 
+// Keydown handles terminal control sequences. Cancellation and preedit
+// must not write bytes, even when the IME closes with an empty result.
+#[cfg(any(windows, test))]
+fn ime_commit(text: &str) -> Option<&[u8]> {
+    (!text.is_empty() && !text.chars().any(char::is_control)).then_some(text.as_bytes())
+}
+
+#[cfg(target_os = "windows")]
+mod ime {
+    use super::*;
+    use std::ops::Range;
+
+    // The shell owns the editable line. Windows owns preedit and the candidate
+    // list. Only a committed string may cross the PTY boundary.
+    struct Target {
+        app: WeakEntity<Backplane>,
+        focus: FocusHandle,
+        key: String,
+        card: bool,
+        caret: Bounds<Pixels>,
+    }
+
+    impl InputHandler for Target {
+        fn selected_text_range(&mut self, _: bool, _: &mut Window, _: &mut App) -> Option<UTF16Selection> {
+            Some(UTF16Selection { range: 0..0, reversed: false })
+        }
+        fn marked_text_range(&mut self, _: &mut Window, _: &mut App) -> Option<Range<usize>> { None }
+        fn text_for_range(&mut self, _: Range<usize>, _: &mut Option<Range<usize>>, _: &mut Window, _: &mut App) -> Option<String> { None }
+        fn replace_text_in_range(&mut self, _: Option<Range<usize>>, text: &str, window: &mut Window, cx: &mut App) {
+            let Some(bytes) = ime_commit(text) else { return };
+            if !self.focus.is_focused(window) { return }
+            let _ = self.app.update(cx, |this, cx| {
+                let t = &mut this.screens.term;
+                if self.card {
+                    if !t.card(&self.key).is_some_and(|c| live(c.state)) { return }
+                    this.card_input(&self.key, bytes.to_vec());
+                } else {
+                    if !t.open || t.key != self.key || t.vt().is_none() { return }
+                    t.wheel = Wheel::default();
+                    t.sel = None;
+                    this.term_send(bytes.to_vec());
+                }
+                cx.notify();
+            });
+        }
+        fn replace_and_mark_text_in_range(&mut self, _: Option<Range<usize>>, _: &str, _: Option<Range<usize>>, _: &mut Window, _: &mut App) {}
+        fn unmark_text(&mut self, _: &mut Window, _: &mut App) {}
+        fn bounds_for_range(&mut self, _: Range<usize>, _: &mut Window, _: &mut App) -> Option<Bounds<Pixels>> { Some(self.caret) }
+        fn character_index_for_point(&mut self, _: Point<Pixels>, _: &mut Window, _: &mut App) -> Option<usize> { None }
+    }
+
+    pub(super) fn at_cursor(cx: &Context<Backplane>, focus: FocusHandle, key: String, card: bool, x: f32, y: f32, height: f32) -> impl IntoElement {
+        let app = cx.entity().downgrade();
+        canvas(|_, _, _| (), move |caret, _, window, cx| {
+            window.handle_input(&focus, Target { app, focus: focus.clone(), key, card, caret }, cx);
+        }).absolute().left(px(x)).top(px(y)).w(px(1.)).h(px(height))
+    }
+}
+
 pub const MAX_SCREENS: usize = 24;
 /// A chat terminal's card shows this many rows until it is expanded.
 pub const CARD_ROWS: usize = 8;
@@ -864,6 +923,10 @@ impl Backplane {
             for r in shown_runs(&line.runs).iter() { row = row.child(div().text_color(fg(r.fg)).when(r.bg != vt::DEFAULT_BG, |d| d.bg(fg(r.bg))).when(r.bold, |d| d.font_weight(FontWeight::BOLD)).when(r.underline, |d| d.underline()).child(r.text.clone())); }
             body = body.child(row);
         }
+        #[cfg(target_os = "windows")]
+        if let Some(f) = focus.clone().filter(|_| running && !popped) {
+            body = body.child(ime::at_cursor(cx, f, key.clone(), true, cur.x as f32 * cw, cur.y.saturating_sub(top) as f32 * LINE_PX, LINE_PX));
+        }
         if running && scroll == 0 && cur.visible && cur.y >= top && cur.y < top + n {
             let k = div().absolute().left(px(cur.x as f32 * cw)).top(px((cur.y - top) as f32 * LINE_PX)).w(px(cw)).h(px(LINE_PX));
             body = body.child(if focused { k.bg(rgba(0xd9dce4aa)) } else { k.border_1().border_color(rgb(0x5a6070)) });
@@ -1136,6 +1199,8 @@ pub fn view(cx: &mut Context<Backplane>, window: &mut Window, light: bool, l: &c
     let fg = |x: u32| rgb(x);
     let mut body = div().relative().font(crate::art::mono_font()).text_size(px(FONT_PX)).line_height(px(lh)).text_color(fg(vt::DEFAULT_FG)).whitespace_nowrap().overflow_hidden().size_full();
     body = body.child(canvas(move |b, _, _| grid.set(b), |_, _, _, _| {}).absolute().size_full());
+    #[cfg(target_os = "windows")]
+    { body = body.child(ime::at_cursor(cx, focus.clone(), t.key.clone(), false, cursor.x as f32 * cw, cursor.y as f32 * lh, lh)); }
     // the selection, under the text
     if let Some(s) = sel {
         let ((r0, c0), (r1, c1)) = s.span(); let top = hist - scroll;
@@ -1214,6 +1279,10 @@ pub fn view(cx: &mut Context<Backplane>, window: &mut Window, light: bool, l: &c
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn ime_commit_sends_utf8_and_leaves_controls_to_keydown() {
+        assert_eq!(ime_commit("中文"), Some("中文".as_bytes()));
+        for text in ["", "\x1b", "\x08", "a\r", "\n"] { assert_eq!(ime_commit(text), None); }
+    }
     #[test] fn streamer_preserves_wide_cells_across_colors() {
         let run = |text: &str, fg| vt::VRun { text: text.into(), fg, bg: 0, bold: false, underline: false };
         let rows = masked_runs(&[run("x=漢", 1), run("字!", 2)], "x=••!");

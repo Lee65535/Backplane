@@ -99,7 +99,14 @@ impl WindowsWindowInner {
             WM_KEYUP => self.handle_keyup_msg(handle, wparam, lparam),
             WM_CHAR => self.handle_char_msg(wparam),
             WM_DEADCHAR => self.handle_dead_char_msg(wparam),
-            WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
+            WM_IME_STARTCOMPOSITION => {
+                self.state.borrow_mut().ime_active = true;
+                self.handle_ime_position(handle)
+            }
+            WM_IME_ENDCOMPOSITION => {
+                self.state.borrow_mut().ime_active = false;
+                None
+            }
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
             WM_IME_REQUEST => self.handle_ime_request(wparam, lparam),
             WM_SETCURSOR => self.handle_set_cursor(handle, lparam),
@@ -337,7 +344,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_syskeydown_msg(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
-        if is_ime_key(handle, wparam) {
+        if is_ime_key(wparam) {
             // Alt+Hankaku/Zenkaku and the like.
             translate_message(handle, wparam, lparam);
             return None;
@@ -368,6 +375,9 @@ impl WindowsWindowInner {
     }
 
     fn handle_syskeyup_msg(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        if is_ime_key(wparam) {
+            return None;
+        }
         let mut lock = self.state.borrow_mut();
         let input = handle_key_event(handle, wparam, lparam, &mut lock, false, |keystroke| {
             PlatformInput::KeyUp(KeyUpEvent { keystroke })
@@ -384,7 +394,7 @@ impl WindowsWindowInner {
     // It's a known bug that you can't trigger `ctrl-shift-0`. See:
     // https://superuser.com/questions/1455762/ctrl-shift-number-key-combination-has-stopped-working-for-a-few-numbers
     fn handle_keydown_msg(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
-        if is_ime_key(handle, wparam) {
+        if is_ime_key(wparam) {
             // Hankaku/Zenkaku, Henkan, Muhenkan and the other IME keys map to no keystroke; the IME still has to see them
             // (`TranslateMessage` hands a `VK_PROCESSKEY` to it), and `DefWindowProc` gets the message as in any Windows program.
             translate_message(handle, wparam, lparam);
@@ -405,7 +415,7 @@ impl WindowsWindowInner {
             .with_input_handler(|input_handler| input_handler.marked_text_range())
             .flatten()
             .is_some();
-        if is_composing {
+        if is_composing || self.state.borrow().ime_active {
             translate_message(handle, wparam, lparam);
             return Some(0);
         }
@@ -427,7 +437,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_keyup_msg(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
-        if is_ime_key(handle, wparam) {
+        if is_ime_key(wparam) {
             return None;
         }
         let mut lock = self.state.borrow_mut();
@@ -651,11 +661,10 @@ impl WindowsWindowInner {
 
     fn handle_ime_position(&self, handle: HWND) -> Option<isize> {
         unsafe {
-            let ctx = ImmGetContext(handle);
-
             let Some(caret_position) = self.retrieve_caret_position() else {
                 return Some(0);
             };
+            let ctx = ImmGetContext(handle);
             {
                 let config = COMPOSITIONFORM {
                     dwStyle: CFS_POINT,
@@ -739,7 +748,9 @@ impl WindowsWindowInner {
             // Japanese IME may send this message with lparam = 0, which indicates that
             // there is no composition string.
             self.with_input_handler(|input_handler| {
-                input_handler.replace_text_in_range(None, "");
+                if input_handler.marked_text_range().is_some() {
+                    input_handler.replace_text_in_range(None, "");
+                }
             })?;
             Some(0)
         } else {
@@ -820,6 +831,9 @@ impl WindowsWindowInner {
 
     fn handle_activate_msg(self: &Rc<Self>, wparam: WPARAM) -> Option<isize> {
         let activated = wparam.loword() > 0;
+        if !activated {
+            self.state.borrow_mut().ime_active = false;
+        }
         let this = self.clone();
         self.executor
             .spawn(async move {
@@ -1353,14 +1367,18 @@ impl WindowsWindowInner {
     }
 }
 
-/// Whether this key message is for the IME: an IME key itself, or a `VK_PROCESSKEY` whose real key is one.
-fn is_ime_key(handle: HWND, wparam: WPARAM) -> bool {
-    let vkey = wparam.loword();
-    if vkey == VK_PROCESSKEY.0 {
-        let real = unsafe { ImmGetVirtualKey(handle) } as u16;
-        return crate::is_windows_ime_vkey(real) && real != VK_PROCESSKEY.0;
-    }
-    crate::is_windows_ime_vkey(vkey)
+// VK_PROCESSKEY means the IME already took this key. The last Backspace can
+// clear the marked range before key dispatch. Recovering the original key
+// here would delete committed text or send the IME's Escape to a shell.
+fn is_ime_key(wparam: WPARAM) -> bool {
+    crate::is_windows_ime_vkey(wparam.loword())
+}
+
+#[test]
+fn processkey_belongs_to_the_ime_even_after_the_last_preedit_update() {
+    assert!(is_ime_key(WPARAM(VK_PROCESSKEY.0 as usize)));
+    assert!(!is_ime_key(WPARAM(VK_BACK.0 as usize)));
+    assert!(!is_ime_key(WPARAM(VK_ESCAPE.0 as usize)));
 }
 
 #[inline]
@@ -1427,11 +1445,6 @@ where
             }))
         }
         vkey => {
-            let vkey = if vkey == VK_PROCESSKEY {
-                VIRTUAL_KEY(unsafe { ImmGetVirtualKey(handle) } as u16)
-            } else {
-                vkey
-            };
             let keystroke = parse_normal_key(vkey, lparam, modifiers)?;
             Some(f(keystroke))
         }

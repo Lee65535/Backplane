@@ -1,5 +1,6 @@
 gpui 0.2.2 (Apache-2.0) vendored without `examples/` (and its `[[example]]` targets), with these changes:
 
+- `src/platform/windows/{events,window}.rs`: leave `VK_PROCESSKEY` with the IME even after the marked range clears. Track composition from start to end so controls with no inline preedit, such as the terminal, also keep composition keys out of application shortcuts.
 - `build.rs`: gpui's Windows step (`mod windows`) is behind the build host's cfg, so a Windows client built on Linux had no shader bytes to include and no manifest. `mod windows_cross` runs instead when the host is not Windows: for a target without debug assertions it copies `windows-shaders/shaders_bytes.rs` into `OUT_DIR`, refusing it unless its first line is the FNV-1a 64 of every `src/platform/windows/*.hlsl`; with `windows-manifest` it embeds the manifest through embed-resource (llvm-rc for -msvc, windres for -gnu*).
 - `Cargo.toml` keeps the `image` 0.25.10 default formats and Rayon except for `avif`, which builds the unused ravif/rav1e encoder. The decoder requires the separate `avif-native` feature, already off. Check the format list when updating `image`.
 - `Cargo.toml`: `embed-resource` is a build dependency on every host, not only Windows.

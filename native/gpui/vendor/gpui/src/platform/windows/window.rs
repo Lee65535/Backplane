@@ -44,6 +44,7 @@ pub struct WindowsWindowState {
 
     pub callbacks: Callbacks,
     pub input_handler: Option<PlatformInputHandler>,
+    pub ime_active: bool,
     pub pending_surrogate: Option<u16>,
     pub last_reported_modifiers: Option<Modifiers>,
     pub last_reported_capslock: Option<Capslock>,
@@ -133,6 +134,7 @@ impl WindowsWindowState {
             min_size,
             callbacks,
             input_handler,
+            ime_active: false,
             pending_surrogate,
             last_reported_modifiers,
             last_reported_capslock,
